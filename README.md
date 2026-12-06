@@ -1,7 +1,7 @@
 # Prompt image to Three.js
 
-This miner drafts with one model and refines with the newest supported model through the competition witness.
-Renders are compared with the prompt image after every round, and the returned module follows the photo's viewing angle.
+This miner drafts with one model, rewrites in full with the newest supported model for its early rounds, then switches to
+small gated patches checked against the prompt image, and returns a module that follows the photo's viewing angle.
 When the photo shows a low object from above, the chosen module is pitched toward the camera before it is handed back
 (renders only, no model calls; `miner404/tilt.py`).
 
