@@ -35,7 +35,7 @@ from .fallback import fallback_module
 from .images import data_url, object_closeup, png_data_url, to_jpeg, view_sheet, zoomed_views
 from .stretch import stretches_by_edits, stretches_whole_object
 
-SOL = "gpt-6.1-sol"  # the draft, patch edits (patch rounds, vertex and speed repairs), render repairs and selects
+SOL = "gpt-6.1-sol"  # patch edits (patch rounds, vertex and speed repairs), render repairs, the redraft and selects
 SOL_FULL = "gpt-6.2-sol"  # whole-module rewrites: the plan's full rounds, the planner's moves on them, the unstretch rewrites
 SOL_GATE = "gpt-6.2-sol"  # the step gate's asks
 SOL_TEXT = "gpt-6.2-sol"  # the text reads
@@ -55,7 +55,7 @@ JOIN_ATTEMPTS = 6
 RENDER_WAITS = (5, 10, 20, 40, 60, 60)
 RENDER_TIMEOUT_RETRIES = 2
 RENDER_THROTTLE_RETRIES = 60  # HTTP 429 from a busy renderer: wait 2-10 s and send the same render again, up to ~10 min
-RRA_GIVE_UPS = 4  # per run: render errors with no HTTP status after the waits taken as RENDER_TIMEOUT; the next one raises
+RRA_GIVE_UPS = 4  # per run: renders given up as RENDER_TIMEOUT (HTTP 500/502/504, or no status after the waits); the 5th raises
 CHAIN_ROOM = 24
 OPTIONAL_ROOM = 12
 DRAFT_ID = 1
@@ -81,7 +81,8 @@ SPEED_REPAIR_ID = 9770  # the speed repair of a module whose texture work is ove
 SPEED_HINTS = 4  # heaviest pixel loops named in the speed repair's request
 SPEED_FALLBACKS = 24  # earlier modules whose texture work is estimated when the shipped one stays over the limit
 # Below the full limit (budget.LOW_BUDGET):
-GATE_LOW_MAX_OUTPUT = 4096  # a gate ask's output cap (its JSON reply stays far below it)
+GATE_LOW_MAX_OUTPUT = 1500  # a gate ask's output cap (its JSON reply stays far below it)
+PATCH_LOW_MAX_OUTPUT = 12000  # a patch edit's output cap at high effort (recorded high patches: at most 8,305); xhigh keeps its cap
 # output tokens held for a module-writing call beyond the module it rewrites (a whole rewrite), and for a patch edit;
 # both are capped at RESERVE_OUTPUT's standard reserve. The requests keep their output caps.
 SIZED_EXTRA = {"high": 8000, "xhigh": 20000, "max": 30000}
@@ -484,7 +485,7 @@ class PatientRenderer:
         self.room = 0
         self.rendered: set[str] = set()
         self.refused = 0
-        self.give_ups = 0  # RRA give-ups in this run (one prompt attempt)
+        self.give_ups = 0  # renders given up in this run (one prompt attempt), of either kind
 
     def render(self, source: str, options: RenderOptions, room: int = 0) -> bytes:
         return self._counted(source, options, room)
@@ -522,6 +523,16 @@ class PatientRenderer:
                  for theta, phi in zip(options.thetas, options.phis, strict=True)]
         return grid_of(tiles, options)
 
+    def _give_up(self, error: Exception) -> RenderRejected:
+        """The RENDER_TIMEOUT rejection for a render the Pods do not save (HTTP 500/502/504, or no status after the waits),
+        at most RRA_GIVE_UPS times per run; past that, RenderUnavailable is raised and the runner retries the prompt."""
+        if self.give_ups >= RRA_GIVE_UPS:
+            if isinstance(error, RenderUnavailable):
+                raise error
+            raise RenderUnavailable(f"Renderer request failed: {error}") from error
+        self.give_ups += 1
+        return _render_timeout()
+
     def _patient(self, source: str, options: RenderOptions) -> bytes:
         waits = iter(RENDER_WAITS)
         timeouts = 0
@@ -539,7 +550,7 @@ class PatientRenderer:
                 if getattr(response, "status_code", None) in self.gateway_codes:
                     timeouts += 1
                     if timeouts > RENDER_TIMEOUT_RETRIES:
-                        raise _render_timeout() from error
+                        raise self._give_up(error) from error
                 if getattr(response, "status_code", None) == 503:
                     time.sleep(busy)
                     busy = min(busy * 2, 10)
@@ -553,9 +564,8 @@ class PatientRenderer:
                     continue
                 wait = next(waits, None)
                 if wait is None:
-                    if getattr(response, "status_code", None) is None and self.give_ups < RRA_GIVE_UPS:  # RRA: no HTTP status
-                        self.give_ups += 1  # and the waits are spent: give up as on HTTP 500/502/504 (the same in generation
-                        raise _render_timeout() from error  # and replay); past RRA_GIVE_UPS in this run: raise as before
+                    if getattr(response, "status_code", None) is None:  # RRA: no HTTP status and the waits are spent
+                        raise self._give_up(error) from error
                     raise
                 time.sleep(wait)
             except (ExchangePending, WitnessError):
@@ -573,7 +583,7 @@ class PatientRenderer:
                     raise
                 timeouts += 1
                 if timeouts > RENDER_TIMEOUT_RETRIES:
-                    raise _render_timeout() from error
+                    raise self._give_up(error) from error
                 time.sleep(next(waits, 60))
 
 
@@ -648,6 +658,7 @@ class StagePlan:
     switch_at: int = 0  # > 0: steps [0, switch_at) run as planned, then `late` replaces the rest of the plan
     late: tuple[Step, ...] = ()  # the steps from switch_at on (below the full limit planned with the late moves, fit_rest_low)
     late_ask_cap: int = 0  # > 0: below the full limit, the gate asks' output cap from switch_at on
+    draft_gate: bool = False  # True: the best of the drafts by the step gate, one challenger at a time (run_stages)
 
 
 @dataclass
@@ -1118,6 +1129,8 @@ class Pipeline:
         ])
         if patch_edit:
             call.instructions = prompts.patch_instructions(self.instructions)
+            if LOW_BUDGET and effort == "high":  # below the full limit a high patch edit's request is capped lower
+                call.max_output_tokens = min(call.max_output_tokens, PATCH_LOW_MAX_OUTPUT)
         if LOW_BUDGET:  # held at the parent module's size plus an allowance; the request keeps its output cap
             call.reserve_output = sized_output(model, effort, patch_edit, len(parent.raw) / MODULE_CHARS_PER_TOKEN,
                                                call.max_output_tokens)
@@ -1292,7 +1305,8 @@ class Pipeline:
             return ""
         agreed = None  # no second read (nothing legible, or the read failed): the first read is kept as is
         if any(readable(item.get("text", "")) for item in items[:12]):
-            check = Call(TEXT_CHECK_ID, SOL_TEXT, prompts.TR_SYSTEM, content, "max", 16384, text=prompts.tr_schema())
+            check = Call(TEXT_CHECK_ID, SOL_TEXT, prompts.TR_SYSTEM, content, "high" if LOW_BUDGET else "max", 16384,
+                         text=prompts.tr_schema())  # below the full limit at high (a max read can run into its cap)
             try:
                 second = self.run_stage(pool, [check])[0]
                 agreed = {text_key(c.get("text", "")) for c in json.loads(second.output_text)["texts"]} if second is not None else None
@@ -1332,19 +1346,29 @@ class Pipeline:
             names = [f"d{i}" for i in range(len(calls))]
             survivors = [c for c in self.modules(pool, calls, names) if c is not None]
             if not survivors:
-                calls = [self.module_call(REDRAFT_ID + i, SOL, "high", [], draft.start)
-                         for i, draft in enumerate(plan.drafts[:3])]
+                calls = [self.module_call(REDRAFT_ID + i, SOL, "high", [], draft.start)  # gated drafts: one redraft
+                         for i, draft in enumerate(plan.drafts[:1 if plan.draft_gate else 3])]
                 survivors = [c for c in self.modules(pool, calls, [f"e{i}" for i in range(len(calls))]) if c is not None]
             if not survivors:
                 return fallback_module(self.image)
             self.best_so_far = survivors[0].source
             drafts = survivors
-            survivors = self.drafts_kept(pool, survivors, plan)
-            kept = list(survivors)  # the draft select's picks, best first (the shipped-module check below falls back to them)
-            survivors = [self.merged_pick(pool, drafts, survivors[0]), *survivors[1:]]
-            for round_index in range(1, plan.merge_rounds):
-                merged = survivors[0]
-                survivors[0] = self.merged_pick(pool, [merged, *drafts], merged, 20 * round_index)
+            if plan.draft_gate:  # the best draft: each later draft that rendered challenges the one kept so far at the step
+                # gate (judge_pick, asks SELECT_ID + 2k and + 2k + 1); no draft select, critique or merge
+                picked = survivors[0]
+                for number, challenger in enumerate(survivors[1:]):
+                    if self.judge_pick(pool, picked, challenger, SELECT_ID + 2 * number):
+                        picked = challenger
+                self.gate_notes = ""  # the draft gates' notes do not go into round 1
+                survivors = [picked]
+                kept = [picked]
+            else:
+                survivors = self.drafts_kept(pool, survivors, plan)
+                kept = list(survivors)  # the draft select's picks, best first (the shipped-module check below falls back to them)
+                survivors = [self.merged_pick(pool, drafts, survivors[0]), *survivors[1:]]
+                for round_index in range(1, plan.merge_rounds):
+                    merged = survivors[0]
+                    survivors[0] = self.merged_pick(pool, [merged, *drafts], merged, 20 * round_index)
             self.best_so_far = survivors[0].source
             steps = list(routed)
             if plan.switch_at:  # the rounds before switch_at exactly as planned; then plan.late, for the planner too

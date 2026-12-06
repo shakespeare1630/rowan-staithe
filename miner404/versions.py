@@ -1,10 +1,12 @@
 from .pipeline import Draft, StagePlan, Step
 
-# whole-module rounds (and their fallbacks) on gpt-6.2-sol; the draft and the patch rounds on gpt-6.1-sol
+# the draft and the whole-module rounds (and their fallbacks) on gpt-6.2-sol; the patch rounds on gpt-6.1-sol
 ACTIVE_PLAN = StagePlan(
     drafts=(
-        # one plain draft: with a single draft the draft select, the critique and the merge do not run
-        Draft(start='plain', model='gpt-6.1-sol', effort='high'),
+        # two plain drafts, the same request (request ids 1-2, independent draws); the better by the step gate (draft 1
+        # against draft 2; draft_gate); no draft select, critique or merge
+        Draft(start='plain', model='gpt-6.2-sol', effort='high'),
+        Draft(start='plain', model='gpt-6.2-sol', effort='high'),
     ),
     steps=(
         Step(rewrites=(('gpt-6.2-sol', 'xhigh'),), focus=('materials', 'shape'), fallback=('gpt-6.2-sol', 'high'), info=('gate',)),
@@ -27,6 +29,7 @@ ACTIVE_PLAN = StagePlan(
         Step(rewrites=(('gpt-6.1-sol', 'xhigh'),), fallback=('gpt-6.1-sol', 'high'), patch=True, info=('gate',), gate_views=1, nudge=' Before anything else, compare the reference photo with the current model for small visible details that the model leaves out or simplifies, and add or sharpen the most visible of them, keeping the overall shape, proportions, pose and colours as they are.'),
     ),
     draft_keep=1,
+    draft_gate=True,
     fill=0.999,
     render_cap=76,
     keep_dark=True,
@@ -48,9 +51,9 @@ ACTIVE_PLAN = _replace(ACTIVE_PLAN, tail=(ACTIVE_PLAN.steps[-1],) * 2)
 
 # From round 6 on: rounds 6-8 whole rewrites (gpt-6.2-sol xhigh, fallback high), then up to 11 patch rounds (gpt-6.1-sol
 # high, 2-view gate) while the budget and the call cap allow; no tail rounds. Below the full limit the gate asks from round
-# 6 on are capped at 2,000 output tokens. Rounds 1-5 run with the plan above, planned as before.
+# 6 on are capped at 1,500 output tokens, as in rounds 1-5. Rounds 1-5 run with the plan above, planned as before.
 _NUDGE = ' Before anything else, compare the reference photo with the current model for small visible details that the model leaves out or simplifies, and add or sharpen the most visible of them, keeping the overall shape, proportions, pose and colours as they are.'
-ACTIVE_PLAN = _replace(ACTIVE_PLAN, tail=(), switch_at=5, late_ask_cap=2000, late=(
+ACTIVE_PLAN = _replace(ACTIVE_PLAN, tail=(), switch_at=5, late_ask_cap=1500, late=(
     *(Step(rewrites=(('gpt-6.2-sol', 'xhigh'),), fallback=('gpt-6.2-sol', 'high'), info=('gate',), nudge=_NUDGE) for _ in range(3)),
     *(Step(rewrites=(('gpt-6.1-sol', 'high'),), fallback=None, patch=True, info=('gate',), nudge=_NUDGE) for _ in range(11)),
 ))
